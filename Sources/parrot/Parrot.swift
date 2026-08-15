@@ -185,10 +185,22 @@ struct Run: ParsableCommand {
         }
         let menuBar = MainActor.assumeIsolated { MenuBarController(modelID: chosenModel.id, hotkeyLabel: hotkey.label) }
 
+        // Where the transcript is meant to land — captured at key-down, so a
+        // focus change mid-dictation can't reroute the text (see InsertionTarget).
+        var insertionTarget: InsertionTarget.Snapshot?
+
         do {
             try monitor.start { event in
                 switch event {
                 case .pressed:
+                    insertionTarget = InsertionTarget.capture()
+                    if let target = insertionTarget, target.isSecure {
+                        insertionTarget = nil
+                        FileHandle.standardError.write(Data(
+                            "✋ secure (password) field focused — dictation refused\n".utf8
+                        ))
+                        return
+                    }
                     do {
                         try capture.start()
                         FileHandle.standardError.write(Data("● recording\n".utf8))
@@ -226,6 +238,9 @@ struct Run: ParsableCommand {
                         }
                         return
                     }
+                    // Immutable copy for the task below — the var itself is only
+                    // touched on the tap callback thread (Sendable hygiene).
+                    let target = insertionTarget
                     Task {
                         let started = Date()
                         do {
@@ -235,7 +250,19 @@ struct Run: ParsableCommand {
                                 String(format: "→ %.2fs · %@\n", elapsed, text).utf8
                             ))
                             await MainActor.run {
-                                TextInjector.inject(text)
+                                if let target,
+                                    !InsertionTarget.isStillValid(target) {
+                                    // Focus moved while transcribing: don't type
+                                    // into whatever stole it. The transcript goes
+                                    // to the clipboard so nothing is lost.
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(text, forType: .string)
+                                    FileHandle.standardError.write(Data(
+                                        "⚠ focus changed — transcript copied to clipboard instead\n".utf8
+                                    ))
+                                } else {
+                                    TextInjector.inject(text)
+                                }
                                 overlay?.hide()
                                 menuBar.setRecording(false)
                             }
